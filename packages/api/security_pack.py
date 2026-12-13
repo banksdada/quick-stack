@@ -188,3 +188,122 @@ def fastapi_docs_kwargs(environment: str | None = None) -> dict:
     if env == "production":
         return {"docs_url": None, "redoc_url": None, "openapi_url": None}
     return {}
+
+
+# --------------------------------------------------------------------------
+# MED pack (global_test.md #2 #4 #5 #8): headers, maintenance, Turnstile,
+# Sentry bootstrap. Framework-free decisions; thin Starlette glue.
+# --------------------------------------------------------------------------
+
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "SAMEORIGIN",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+}
+
+IS_PRODUCTION = (os.getenv("ENVIRONMENT", "development") == "production")
+
+
+def apply_security_headers(headers, production: bool = False) -> None:
+    """Set security headers on a mutable mapping (Starlette/WSGI headers)."""
+    for name, value in SECURITY_HEADERS.items():
+        headers.setdefault(name, value)
+    if production:
+        headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+
+
+def maintenance_allows(mode: str, method: str, *, is_admin: bool, is_login_path: bool) -> bool:
+    """Decision for the maintenance middleware (item 8).
+
+    down:     only admins + login paths pass
+    readonly: reads pass for everyone; writes need admin
+    off/other: everything passes
+    """
+    mode = (mode or "off").lower()
+    if mode not in ("down", "readonly") or is_admin:
+        return True
+    if mode == "down":
+        return is_login_path
+    return method.upper() in ("GET", "HEAD", "OPTIONS")
+
+
+def verify_turnstile(token: str, secret: str | None = None, remote_ip: str | None = None,
+                     timeout: float = 10.0, opener=None) -> bool:
+    """Verify a Cloudflare Turnstile token (item 4).
+
+    No-op True when no secret is configured (deploy-safe).
+    """
+    secret = secret if secret is not None else os.getenv("TURNSTILE_SECRET_KEY", "")
+    if not secret:
+        return True
+    if not token:
+        return False
+    import json as _json
+    import urllib.parse
+    import urllib.request
+
+    data = urllib.parse.urlencode(
+        {"secret": secret, "response": token, **({"remoteip": remote_ip} if remote_ip else {})}
+    ).encode()
+    req = urllib.request.Request(
+        "https://challenges.cloudflare.com/turnstile/v0/siteverify", data=data, method="POST"
+    )
+    open_fn = opener or urllib.request.urlopen
+    with open_fn(req, timeout=timeout) as resp:  # fixed https URL above
+        payload = _json.loads(resp.read().decode("utf-8"))
+    return payload.get("success") is True
+
+
+def init_sentry(dsn: str | None = None, environment: str | None = None) -> bool:
+    """Initialise Sentry when a DSN is configured; return whether it did."""
+    dsn = dsn if dsn is not None else os.getenv("SENTRY_DSN", "")
+    if not dsn:
+        return False
+    try:
+        import sentry_sdk
+    except ImportError:
+        return False
+    sentry_sdk.init(
+        dsn=dsn,
+        environment=environment or os.getenv("ENVIRONMENT", "development"),
+        traces_sample_rate=0.0,
+    )
+    return True
+
+
+def security_headers_middleware_class():
+    """Starlette BaseHTTPMiddleware subclass adding the security headers."""
+    from starlette.middleware.base import BaseHTTPMiddleware
+
+    class _SecurityHeadersMiddleware(BaseHTTPMiddleware):
+        async def dispatch(self, request, call_next):
+            response = await call_next(request)
+            apply_security_headers(response.headers, production=IS_PRODUCTION)
+            return response
+
+    return _SecurityHeadersMiddleware
+
+
+def maintenance_middleware_class(admin_token_env: str = "ADMIN_TOKEN", mode_env: str = "MAINTENANCE_MODE"):
+    """Starlette middleware implementing maintenance_allows from env."""
+    from starlette.middleware.base import BaseHTTPMiddleware
+    from starlette.responses import JSONResponse
+
+    class _MaintenanceMiddleware(BaseHTTPMiddleware):
+        async def dispatch(self, request, call_next):
+            mode = os.getenv(mode_env, "off")
+            admin_token = os.getenv(admin_token_env, "")
+            is_admin = bool(admin_token) and request.headers.get("x-admin-token") == admin_token
+            path = request.url.path
+            is_login = path in ("/health", "/") or "login" in path
+            if not maintenance_allows(mode, request.method, is_admin=is_admin, is_login_path=is_login):
+                detail = (
+                    "We're briefly closed for maintenance. Please check back shortly."
+                    if mode == "down"
+                    else "The site is read-only during maintenance."
+                )
+                return JSONResponse({"error": "maintenance", "detail": detail}, status_code=503)
+            return await call_next(request)
+
+    return _MaintenanceMiddleware

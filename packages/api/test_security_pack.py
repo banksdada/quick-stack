@@ -108,3 +108,46 @@ class ProductionGuardTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class MedPackTest(unittest.TestCase):
+    def test_maintenance_modes(self):
+        from security_pack import maintenance_allows
+        self.assertTrue(maintenance_allows("off", "POST", is_admin=False, is_login_path=False))
+        self.assertFalse(maintenance_allows("down", "GET", is_admin=False, is_login_path=False))
+        self.assertTrue(maintenance_allows("down", "GET", is_admin=False, is_login_path=True))
+        self.assertTrue(maintenance_allows("down", "POST", is_admin=True, is_login_path=False))
+        self.assertTrue(maintenance_allows("readonly", "GET", is_admin=False, is_login_path=False))
+        self.assertFalse(maintenance_allows("readonly", "POST", is_admin=False, is_login_path=False))
+        self.assertTrue(maintenance_allows("readonly", "POST", is_admin=True, is_login_path=False))
+
+    def test_security_headers(self):
+        from security_pack import apply_security_headers
+        h = {}
+        apply_security_headers(h, production=True)
+        self.assertEqual(h["X-Content-Type-Options"], "nosniff")
+        self.assertIn("max-age", h["Strict-Transport-Security"])
+        h2 = {}
+        apply_security_headers(h2, production=False)
+        self.assertNotIn("Strict-Transport-Security", h2)
+
+    def test_turnstile_noop_without_secret(self):
+        from security_pack import verify_turnstile
+        self.assertTrue(verify_turnstile("", secret=""))
+
+    def test_turnstile_verifies_with_opener(self):
+        import io, json as _json
+        from security_pack import verify_turnstile
+
+        class Resp(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def opener(req, timeout=None):
+            return Resp(_json.dumps({"success": True}).encode())
+
+        self.assertTrue(verify_turnstile("tok", secret="s", opener=opener))
+        self.assertFalse(verify_turnstile("", secret="s", opener=opener))
+
+    def test_sentry_noop_without_dsn(self):
+        from security_pack import init_sentry
+        self.assertFalse(init_sentry(dsn=""))
